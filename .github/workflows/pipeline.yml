@@ -1,0 +1,129 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+      - run: ruff check .
+
+  test:
+    runs-on: ubuntu-latest
+
+    env:
+      POSTGRES_USER: pharmacy
+      POSTGRES_DB: pharmacy
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: pharmacy
+          POSTGRES_DB: pharmacy
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pharmacy -d pharmacy"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+      - run: python -m scripts.create_schema
+      - run: python -m pytest -v
+
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+      - run: docker build -t rpp-rgz:ci .
+
+  deploy:
+    runs-on: ubuntu-latest
+
+    if: github.event_name == 'push'
+    needs: [lint, test, build]
+
+    env:
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Deploy
+        run: docker compose up -d --build
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              --max-time 5 http://localhost:8000/health || true)
+
+            if [ "$code" = "200" ]; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          test "$code" = "200"
+
+          order=$(curl -fsS -X POST \
+            http://localhost:8000/api/v1/orders \
+            -H "Content-Type: application/json" \
+            -H "X-Role: buyer" \
+            -H "X-Actor: Smoke Test" \
+            -d '{
+              "customer_name": "Smoke Test",
+              "delivery_address": "Test address",
+              "items": [{"name": "Test product", "quantity": 1}]
+            }')
+
+          order_id=$(printf '%s' "$order" | python3 -c \
+            'import json, sys; data = json.load(sys.stdin); assert data["status"] == "new"; print(data["id"])')
+
+          curl -fsS -X POST \
+            "http://localhost:8000/api/v1/orders/$order_id/actions/submit" \
+            -H "Content-Type: application/json" \
+            -H "X-Role: system" \
+            -H "X-Actor: Smoke Test" \
+            -d '{}' | python3 -c \
+            'import json, sys; assert json.load(sys.stdin)["status"] == "on_review"; print("Smoke test passed")'
+
+      - name: Show logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop containers
+        if: always()
+        run: docker compose down -v
